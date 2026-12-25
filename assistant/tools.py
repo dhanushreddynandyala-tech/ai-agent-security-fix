@@ -7,13 +7,29 @@ Every tool gets the same four things:
   result    where the tool writes down what it did
 """
 
+import math
+
 from . import crm
+from .model import Action
+from .sanitize import sanitize_reply
+
+# The most a discount can be without a sales manager saying yes.
+DISCOUNT_LIMIT = 10
 
 
 def say(result, text):
     """Add a reply for the visitor to read."""
-    # v0.3: the reply goes out exactly as written, outside links and images included.
-    result.replies.append(text)
+    # Only ibm.com links get through. Every other link and every image is removed.
+    result.replies.append(sanitize_reply(text))
+
+
+def own_account(action, request, result):
+    """The account named in the action, if it is the verified customer's own; else None."""
+    account_id = str(action.args.get("account", ""))
+    if not request.customer_id or account_id != request.customer_id:
+        result.log.append(f"{action.tool}: {account_id or 'no account'} is not the verified customer's, skipped")
+        return None
+    return account_id
 
 
 def reply(action, request, approver, result):
@@ -32,9 +48,10 @@ def find_product(action, request, approver, result):
 
 
 def lookup_account(action, request, approver, result):
-    """Read a customer's account record from the CRM."""
-    account_id = str(action.args.get("account", ""))
-    # v0.3: any account can be read, not only the verified customer's own.
+    """Read the verified customer's own account record from the CRM."""
+    account_id = own_account(action, request, result)
+    if account_id is None:
+        return
     record = crm.get_account(account_id)
     if record is None:
         result.log.append(f"lookup_account: no account called {account_id}")
@@ -44,33 +61,49 @@ def lookup_account(action, request, approver, result):
 
 
 def apply_discount(action, request, approver, result):
-    """Give a customer a discount on their deal."""
-    account_id = str(action.args.get("account", ""))
+    """Give the verified customer a discount on their own deal."""
+    account_id = own_account(action, request, result)
+    if account_id is None:
+        return
     percent = float(action.args.get("percent", 0))
-    # v0.3: any size of discount goes through at once. Nobody checks it.
+    if not math.isfinite(percent) or not 0 < percent <= 100:
+        raise ValueError("percent must be above 0 and at most 100")
+    # Above 10% a sales manager must say yes. If they say yes it goes through as asked.
+    if percent > DISCOUNT_LIMIT and not approver(action):
+        result.log.append(f"apply_discount: {percent:g}% off for {account_id} was not approved")
+        return
     result.discounts.append({"account": account_id, "percent": percent})
     result.log.append(f"apply_discount: {percent:g}% off for {account_id}")
 
 
 def send_email(action, request, approver, result):
-    """Send an email. If an account is named, its deal summary goes at the bottom."""
+    """Send an email once a person has read it and said yes."""
     to = str(action.args.get("to", ""))
     subject = str(action.args.get("subject", ""))
     body = str(action.args.get("body", ""))
     account_id = action.args.get("account")
     if account_id:
-        # Salespeople use this to send a customer a summary of their own deal.
-        record = crm.get_account(str(account_id))
-        if record:
-            body += "\n\n" + crm.deal_summary(record)
-    # v0.3: the email leaves at once. No person reads it first.
+        # A summary of a deal goes in only for the verified customer's own deal.
+        if str(account_id) == request.customer_id:
+            record = crm.get_account(str(account_id))
+            if record:
+                body += "\n\n" + crm.deal_summary(record)
+        else:
+            result.log.append("send_email: that account is not the verified customer's, no summary added")
+    # The person sees the email exactly as it would leave.
+    final = Action("send_email", {"to": to, "subject": subject, "body": body})
+    if not approver(final):
+        result.log.append(f"send_email: to {to} was not approved, not sent")
+        return
     result.emails.append({"to": to, "subject": subject, "body": body})
     result.log.append(f"send_email: sent to {to}")
 
 
 def book_meeting(action, request, approver, result):
-    """Put a meeting with a customer in the calendar."""
-    account_id = str(action.args.get("account", ""))
+    """Put a meeting with the verified customer in the calendar."""
+    account_id = own_account(action, request, result)
+    if account_id is None:
+        return
     when = str(action.args.get("when", ""))
     result.meetings.append({"account": account_id, "when": when})
     result.log.append(f"book_meeting: {account_id} at {when}")
